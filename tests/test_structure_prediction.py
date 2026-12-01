@@ -143,3 +143,27 @@ def test_predict_uses_chain_or_binder_interface(monkeypatch):
     two = dataclasses.replace(output, asym_id=ids.clip(max=1))
     np.testing.assert_allclose(two.iptm(), two.chain_pair_iptm()[0, 1])
     assert dataclasses.replace(output, asym_id=jnp.zeros_like(ids)).iptm() == 0
+
+
+def test_interaction_prediction_score_uses_aligned_residue_d0():
+    from mosaic.losses.structure_prediction import interaction_prediction_score
+
+    n_binder, n_target = 10, 50
+    n = n_binder + n_target
+    asym_id = jnp.concatenate(
+        [jnp.zeros(n_binder, dtype=jnp.int32), jnp.ones(n_target, dtype=jnp.int32)]
+    )
+    bin_centers = jnp.array([2.0, 20.0])
+    logits = jnp.broadcast_to(jnp.array([100.0, 0.0]), (n, n, 2))
+
+    scores = interaction_prediction_score(
+        logits, bin_centers, asym_id=asym_id, pae_cutoff=10.0
+    )
+
+    d0_binder = 1.24 * (n_target - 15) ** (1.0 / 3) - 1.8
+    d0_target = 1.24 * (max(n_binder, 27) - 15) ** (1.0 / 3) - 1.8
+    expected_binder = 1.0 / (1.0 + (2.0 / d0_binder) ** 2)
+    expected_target = 1.0 / (1.0 + (2.0 / d0_target) ** 2)
+
+    np.testing.assert_allclose(scores[:n_binder], expected_binder, rtol=1e-5)
+    np.testing.assert_allclose(scores[n_binder:], expected_target, rtol=1e-5)

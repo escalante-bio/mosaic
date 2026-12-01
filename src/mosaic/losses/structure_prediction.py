@@ -31,7 +31,7 @@ def interaction_prediction_score(
     d0 = 1.24 * (jnp.clip(n_residues, min=27) - 15) ** (1.0 / 3) - 1.8
 
     tm_per_bin = 1.0 / (1 + jnp.square(bin_centers) / jnp.square(d0))
-    predicted_tm_term = jnp.sum(probs * tm_per_bin, axis=-1)
+    predicted_tm_term = jnp.sum(probs * tm_per_bin[:, None, :], axis=-1)
 
     normed_residue_mask = pair_mask / (1e-8 + n_residues)
     per_alignment = jnp.sum(predicted_tm_term * normed_residue_mask, axis=-1)
