@@ -408,7 +408,12 @@ class DiffusionStructurePredictionModel[Features](StructurePredictionModel[Featu
         self, trunk: Trunk[Features], *, sampler: SamplerSettings, key: PRNGKeyArray
     ) -> StructureModelOutput:
         """Sample one structure from the trunk and evaluate the heads."""
-        coords = self.structure_sampler(trunk, sampler).sample(key)
+        return self.evaluate_structure(trunk, self.structure_sampler(trunk, sampler).sample(key))
+
+    def evaluate_structure(
+        self, trunk: Trunk[Features], coords: Float[Array, "A 3"]
+    ) -> StructureModelOutput:
+        """Evaluate the heads on the structure `coords`, sampled from `trunk`."""
         tokens = self.tokens(trunk.features)
         distogram = self.distogram(trunk)
         confidence = self.confidence(trunk, coords)

@@ -228,8 +228,6 @@ class ProteinMPNNLoss(LossTerm):
 
         return -binder_ll, {"protein_mpnn_ll": binder_ll}
 
-# TODO: implement autoregressive sampling
-# for now though the jacobi method converges quickly enough
 def inverse_fold(
     mpnn: ProteinMPNN,
     binder_length: int,
@@ -238,7 +236,21 @@ def inverse_fold(
     key,
     jacobi_iterations: int = 10,
     bias: Float[Array, "N 20"] | None = None,
+    decoding_order: Float[Array, " T"] | None = None,
 ):
+    """Sample the first `binder_length` residues of `output`'s complex from ProteinMPNN at
+    temperature `temp`, given the rest of the complex.
+
+    With the Gumbel noise fixed, each Jacobi iteration takes `argmax(logits + temp *
+    gumbel)` at every binder position, which settles one more position in decoding order.
+    After as many iterations as there are binder positions, the result is exactly an
+    autoregressive sample; fewer suffice when `bias` pins some of them, which then settle
+    in the first iteration.
+
+    `bias` is added to the binder's logits. `decoding_order` gives each residue of the
+    complex a rank, lowest decoded first; by default the target comes first and the binder
+    follows in a random order."""
+    k_encode, k_order, k_gumbel, k_init = jax.random.split(key, 4)
     coords = output.backbone_coordinates
 
     total_length = output.full_sequence.shape[0]
@@ -251,14 +263,15 @@ def inverse_fold(
         mask=mpnn_mask,
         residue_idx=residue_idx,
         chain_encoding_all=output.asym_id,
-        key=key,
+        key=k_encode,
     )
 
-    decoding_order = (
-        jax.random.uniform(key, shape=(total_length,)).at[:binder_length].add(2.0)
-    )
+    if decoding_order is None:
+        decoding_order = (
+            jax.random.uniform(k_order, shape=(total_length,)).at[:binder_length].add(2.0)
+        )
 
-    gumbel = jax.random.gumbel(key, (binder_length, 20))
+    gumbel = jax.random.gumbel(k_gumbel, (binder_length, 20))
 
     def seq_to_logits(sequence: Int[Array, " N"]):
         full_sequence = output.full_sequence.at[:binder_length].set(
@@ -278,7 +291,7 @@ def inverse_fold(
 
         return logits[:binder_length] @ boltz_to_mpnn_matrix().T
 
-    sequence = jax.random.randint(key = key, minval=0, maxval=20, shape=binder_length)
+    sequence = jax.random.randint(k_init, minval=0, maxval=20, shape=binder_length)
 
     def step(sequence, _):
         logits = seq_to_logits(sequence)

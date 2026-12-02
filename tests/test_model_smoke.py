@@ -50,6 +50,8 @@ MODEL_FACTORIES = [
     pytest.param(("mosaic.models.promera", "Promera", ()), id="promera"),
     pytest.param(("mosaic.models.opendde", "OpenDDE.v1", ()), id="opendde-v1"),
     pytest.param(("mosaic.models.opendde", "OpenDDE.abag", ()), id="opendde-abag"),
+    pytest.param(("mosaic.models.opendde", "OpenDDE.v2", ()), id="opendde-v2"),
+    pytest.param(("mosaic.models.opendde", "OpenDDE.v2_co", ()), id="opendde-v2-co"),
     pytest.param(("mosaic.models.mol1", "Mol1", ()), id="mol1"),
     pytest.param(("mosaic.models.bioemu2", "BioEmu2", ()), id="bioemu2"),
     pytest.param(("mosaic.models.atlasfold", "AtlasFold", ()), id="atlasfold-m"),
@@ -61,7 +63,8 @@ MODEL_FACTORIES = [
 FORWARD_FACTORIES = [
     factory
     for factory in MODEL_FACTORIES
-    if factory.id not in {"esmfold2_experimental_fast_cutoff2025", "opendde-abag"}
+    if factory.id
+    not in {"esmfold2_experimental_fast_cutoff2025", "opendde-abag", "opendde-v2-co"}
 ]
 
 
