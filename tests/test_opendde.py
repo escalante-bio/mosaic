@@ -1,5 +1,6 @@
 """Test `OpenDDE` with jfold's featurization and forward pass."""
 
+import types
 
 import gemmi
 import jax
@@ -8,10 +9,12 @@ import numpy as np
 import pytest
 from jfold.featurize.system import THREE_LETTER
 from jfold.featurize.views import opendde as view
+from jfold.models import opendde as jfold_opendde
 from jfold_testing import atom_positions
 
 from mosaic.common import TOKENS
 from mosaic.models import opendde
+from mosaic.models.jfold_featurize import jfold_system
 from mosaic.models.opendde import OpenDDE
 from mosaic.structure_prediction import ATOM37_NAMES, PolymerType, TargetChain
 
@@ -79,6 +82,60 @@ def test_rebuilt_binder_is_the_designed_sequence(binder):
         if k not in skip:
             np.testing.assert_array_equal(real[k], v, err_msg=k)
     _assert_same_conformers(real["ref_pos"], ref["ref_pos"], ref["atom_to_token_idx"])
+
+
+def _constraints():
+    """A site on target residues 5-7 near the binder, chain A, and a pair bound between the
+    binder's first residue and target residue 10."""
+    return opendde.DistanceConstraints(
+        pair=[opendde.PairDistance([("A", 1)], [("B", 10)], 12.0)],
+        site=[opendde.SiteDistance(["A"], [("B", n) for n in (5, 6, 7)], 8.0)],
+    )
+
+
+def test_constraints_reach_the_model():
+    """Check that a design's distance constraints are the view's, survive `set_sequence`
+    and become the model's pair features."""
+    target = [TargetChain("MKTAYIAKQRG", use_msa=False)]
+    design = opendde.binder_features(
+        4, target, key=jax.random.key(0), constraints=_constraints()
+    )
+    system = jfold_system([TargetChain("WWWW", use_msa=False), *target])
+    expected = view.distance_constraint(system, _constraints())
+    assert expected[..., 0].sum() == 2 and expected[..., 3].sum() == 12
+    designed = opendde.set_binder_sequence(design, _onehot("ACDE"), jax.random.key(1))
+    np.testing.assert_array_equal(designed.features["distance_constraint"], expected)
+    pair = jfold_opendde.features(designed.features).pair_features
+    np.testing.assert_array_equal(pair, expected)
+    assert (
+        "distance_constraint"
+        not in opendde.binder_features(4, target, key=jax.random.key(0)).features
+    )
+
+
+def test_v1_refuses_constraints():
+    v1 = OpenDDE(types.SimpleNamespace(trunk_init=None))
+    target = [TargetChain("MKTAYIAKQRG", use_msa=False)]
+    with pytest.raises(ValueError, match="only OpenDDE v2"):
+        v1.binder_features(4, target, key=jax.random.key(0), constraints=_constraints())
+    with pytest.raises(ValueError, match="only OpenDDE v2"):
+        v1.target_only_features(
+            target, key=jax.random.key(0), constraints=_constraints()
+        )
+
+
+def test_x_is_a_masked_backbone():
+    """Check that an X in a target keeps only its backbone atoms, as upstream's masked
+    design does."""
+    features = opendde.target_only_features(
+        [TargetChain("MKXAY", use_msa=False)], key=jax.random.key(0)
+    )
+    atoms = np.flatnonzero(features["atom_to_token_idx"] == 2)
+    names = [
+        "".join(chr(c + 32) for c in n).strip()
+        for n in features["ref_atom_name_chars"][atoms].argmax(-1)
+    ]
+    assert names == ["N", "CA", "C", "O"]
 
 
 @pytest.fixture(scope="module")
@@ -155,3 +212,20 @@ def test_samplers(model):
     assert sampler.center.__name__ == "masked_centering"
     assert sampler.align.__name__ == "no_alignment"
     assert (model.design_recycling_steps, model.inference_recycling_steps) == (4, 10)
+
+
+@pytest.mark.slow
+@pytest.mark.model_forward
+def test_constrained_design_prediction():
+    """Check that OpenDDE v2 predicts a sensible structure for a constrained design."""
+    model = OpenDDE.v2()
+    chains = [TargetChain(sequence=TARGET, use_msa=False)]
+    features = model.binder_features(
+        BINDER_LENGTH, chains, key=jax.random.key(5), constraints=_constraints()
+    )
+    pssm = jax.nn.softmax(
+        2.0 * jax.random.normal(jax.random.key(1), (BINDER_LENGTH, 20))
+    )
+    prediction = model.predict(PSSM=pssm, features=features, key=jax.random.key(4))
+    _assert_sensible(prediction, BINDER_LENGTH)
+    assert 0 <= float(prediction.iptm) <= 1

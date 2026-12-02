@@ -3,7 +3,13 @@
 Inputs are featurized with `jfold.featurize`, which builds the same features as upstream
 OpenDDE apart from the random placement of reference conformers. The forward pass uses
 jfold's converted OpenDDE weights from `jfold.pretrained`. Only protein chains of the 20
-amino acids and X are supported, without templates."""
+amino acids and X are supported, without templates.
+
+An X is a masked residue, as in upstream OpenDDE 2.0: the model designs its backbone, and it
+has no side chain, sequence identity or MSA column.
+
+The v2 weights take `DistanceConstraints`, which name chains by the ids `jfold_system`
+gives them: A, B, ... in order, with the binder first in `binder_features`."""
 
 import equinox as eqx
 import jax
@@ -12,9 +18,15 @@ import numpy as np
 from jaxtyping import Array, Float, Int, PRNGKeyArray
 from jfold import pretrained
 from jfold.featurize.views import opendde as view
+from jfold.featurize.views.opendde import (  # noqa: F401 (PairDistance, SiteDistance re-exported)
+    DistanceConstraints,
+    PairDistance,
+    SiteDistance,
+)
 from jfold.featurize.views.protenix import NUM_CLASSES
 from jfold.model import StructureModel
 from jfold.models import opendde as jfold_opendde
+from jfold.models.mol1 import ConstraintTrunkInit
 from jfold.sampling import random_rotation
 from jfold.slots import Features as JFeatures
 
@@ -39,7 +51,12 @@ INFERENCE_RECYCLING_STEPS = 10
 # Distogram bin centres, from `confidence.distogram` in OpenDDE's config.
 OPENDDE_DISTOGRAM_BINS = 2.25 + (np.arange(96) + 0.5) * (25.75 - 2.25) / 96
 
-_CHECKPOINTS = {"opendde_v1": "opendde.pt", "opendde_abag": "opendde_abag.pt"}
+_CHECKPOINTS = {
+    "opendde_v1": "opendde.pt",
+    "opendde_abag": "opendde_abag.pt",
+    "opendde_v2": "opendde_v2.pt",
+    "opendde_v2_co": "opendde_v2_co.pt",
+}
 
 # The most atoms a residue can have, reached by a C-terminal Trp.
 MAX_RESIDUE_ATOMS = 15
@@ -124,26 +141,37 @@ def model_features(f: dict) -> dict:
     return {k: jnp.asarray(v) for k, v in f.items()}
 
 
-def target_only_features(chains: list[TargetChain], *, key: PRNGKeyArray):
-    """Featurize `chains`.
+def target_only_features(
+    chains: list[TargetChain],
+    *,
+    key: PRNGKeyArray,
+    constraints: DistanceConstraints | None = None,
+):
+    """Featurize `chains`, with any distance `constraints` between them.
 
     `key` randomly rotates and translates each residue's reference conformer, as upstream
     does with numpy's global RNG."""
     check_chains(chains, "OpenDDE", templates=False)
-    return model_features(view.features(jfold_system(chains), key=key))
+    system = jfold_system(chains)
+    return model_features(view.features(system, key=key, constraints=constraints))
 
 
 def binder_features(
-    binder_length: int, chains: list[TargetChain], *, key: PRNGKeyArray
+    binder_length: int,
+    chains: list[TargetChain],
+    *,
+    key: PRNGKeyArray,
+    constraints: DistanceConstraints | None = None,
 ) -> DesignFeatures:
-    """Featurize a poly-Trp binder followed by `chains` for design.
+    """Featurize a poly-Trp binder, chain A, followed by `chains` for design, with any
+    distance `constraints`.
 
     Trp has the most atoms, so the atoms of any binder sequence fit in its slots."""
     if binder_length < 1:
         raise ValueError("OpenDDE binder_length must be positive")
     check_chains(chains, "OpenDDE", templates=False)
     system = jfold_system([TargetChain("W" * binder_length, use_msa=False), *chains])
-    features = model_features(view.features(system, key=key))
+    features = model_features(view.features(system, key=key, constraints=constraints))
     return DesignFeatures(
         features=features,
         residues=residue_tables(),
@@ -261,8 +289,8 @@ class OpenDDE(DiffusionStructurePredictionModel[dict | DesignFeatures]):
         inference_recycling_steps: int = INFERENCE_RECYCLING_STEPS,
         backprop_all_passes: bool = False,
     ):
-        """Wrap a converted OpenDDE model. Use `OpenDDE.v1()` or `OpenDDE.abag()` to load
-        released checkpoints."""
+        """Wrap a converted OpenDDE model. Use `OpenDDE.v1()`, `.abag()`, `.v2()` or
+        `.v2_co()` to load released checkpoints."""
         self.model = model
         self.design_recycling_steps = design_recycling_steps
         self.inference_recycling_steps = inference_recycling_steps
@@ -285,16 +313,48 @@ class OpenDDE(DiffusionStructurePredictionModel[dict | DesignFeatures]):
         """Load OpenDDE with the antibody-antigen weights."""
         return cls._release("opendde_abag", **settings)
 
-    def target_only_features(self, chains: list[TargetChain], *, key: PRNGKeyArray):
-        """Featurize `chains`. `key` randomly places the reference conformers."""
-        return target_only_features(chains, key=key)
+    @classmethod
+    def v2(cls, **settings) -> "OpenDDE":
+        """Load OpenDDE v2, which takes distance constraints. Its weights are under the
+        OpenDDE-v2 Community License, not Apache-2.0: running the model for outside parties
+        needs a written agreement with Aureka."""
+        return cls._release("opendde_v2", **settings)
+
+    @classmethod
+    def v2_co(cls, **settings) -> "OpenDDE":
+        """Load OpenDDE v2's design-optimized weights, which upstream recommends for
+        designing masked (X) residues. They are under the same license as `v2`."""
+        return cls._release("opendde_v2_co", **settings)
+
+    def _check_constraints(self, constraints: DistanceConstraints | None) -> None:
+        takes = isinstance(self.model.trunk_init, ConstraintTrunkInit)
+        if constraints is not None and not takes:
+            raise ValueError("only OpenDDE v2 takes distance constraints")
+
+    def target_only_features(
+        self,
+        chains: list[TargetChain],
+        *,
+        key: PRNGKeyArray,
+        constraints: DistanceConstraints | None = None,
+    ):
+        """Featurize `chains`, with any distance `constraints`. `key` randomly places the
+        reference conformers."""
+        self._check_constraints(constraints)
+        return target_only_features(chains, key=key, constraints=constraints)
 
     def binder_features(
-        self, binder_length: int, chains: list[TargetChain], *, key: PRNGKeyArray
+        self,
+        binder_length: int,
+        chains: list[TargetChain],
+        *,
+        key: PRNGKeyArray,
+        constraints: DistanceConstraints | None = None,
     ):
-        """Featurize a binder followed by `chains` for design. `key` randomly places the
-        reference conformers."""
-        return binder_features(binder_length, chains, key=key)
+        """Featurize a binder, chain A, followed by `chains` for design, with any distance
+        `constraints`. `key` randomly places the reference conformers."""
+        self._check_constraints(constraints)
+        return binder_features(binder_length, chains, key=key, constraints=constraints)
 
     def set_sequence(
         self,
