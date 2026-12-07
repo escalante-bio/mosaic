@@ -33,9 +33,9 @@ BINDER_LENGTH = 12
 def test_unsupported_chains_raise(chain):
     key = jax.random.key(0)
     with pytest.raises(NotImplementedError, match="OpenDDE on jfold"):
-        opendde.target_only_features([chain], key=key)
+        opendde.target_only_features([chain], architecture="opendde_v2", key=key)
     with pytest.raises(NotImplementedError, match="OpenDDE on jfold"):
-        opendde.binder_features(4, [chain], key=key)
+        opendde.binder_features(4, [chain], architecture="opendde_v2", key=key)
 
 
 def _onehot(sequence: str):
@@ -61,11 +61,15 @@ def test_rebuilt_binder_is_the_designed_sequence(binder):
         TargetChain("MKTAYIAKQRG", use_msa=False),
         TargetChain("ACDW", use_msa=False),
     ]
-    design = opendde.binder_features(len(binder), target, key=jax.random.key(0))
+    design = opendde.binder_features(
+        len(binder), target, architecture="opendde_v2", key=jax.random.key(0)
+    )
     pssm = _onehot(binder)
     ours = opendde.set_binder_sequence(design, pssm, jax.random.key(1)).features
     ref = opendde.target_only_features(
-        [TargetChain(binder, use_msa=False), *target], key=jax.random.key(2)
+        [TargetChain(binder, use_msa=False), *target],
+        architecture="opendde_v2",
+        key=jax.random.key(2),
     )
     num_atoms = ref["ref_pos"].shape[0]
     assert int(ours["atom_pad_mask"].sum()) == num_atoms
@@ -98,7 +102,11 @@ def test_constraints_reach_the_model():
     and become the model's pair features."""
     target = [TargetChain("MKTAYIAKQRG", use_msa=False)]
     design = opendde.binder_features(
-        4, target, key=jax.random.key(0), constraints=_constraints()
+        4,
+        target,
+        architecture="opendde_v2",
+        key=jax.random.key(0),
+        constraints=_constraints(),
     )
     system = jfold_system([TargetChain("WWWW", use_msa=False), *target])
     expected = view.distance_constraint(system, _constraints())
@@ -109,7 +117,9 @@ def test_constraints_reach_the_model():
     np.testing.assert_array_equal(pair, expected)
     assert (
         "distance_constraint"
-        not in opendde.binder_features(4, target, key=jax.random.key(0)).features
+        not in opendde.binder_features(
+            4, target, architecture="opendde_v2", key=jax.random.key(0)
+        ).features
     )
 
 
@@ -128,7 +138,9 @@ def test_x_is_a_masked_backbone():
     """Check that an X in a target keeps only its backbone atoms, as upstream's masked
     design does."""
     features = opendde.target_only_features(
-        [TargetChain("MKXAY", use_msa=False)], key=jax.random.key(0)
+        [TargetChain("MKXAY", use_msa=False)],
+        architecture="opendde_v2",
+        key=jax.random.key(0),
     )
     atoms = np.flatnonzero(features["atom_to_token_idx"] == 2)
     names = [
@@ -212,6 +224,20 @@ def test_samplers(model):
     assert sampler.center.__name__ == "masked_centering"
     assert sampler.align.__name__ == "no_alignment"
     assert (model.design_recycling_steps, model.inference_recycling_steps) == (4, 10)
+
+
+@pytest.mark.slow
+def test_v1_featurizes_v1_templates(model):
+    """Check that v1 gets OpenDDE 1.0's empty templates, which its weights were trained
+    with, not 2.0's."""
+    assert model.architecture == "opendde_v1"
+    chains = [TargetChain(sequence=TARGET, use_msa=False)]
+    target = model.target_only_features(chains, key=jax.random.key(0))
+    design = model.binder_features(4, chains, key=jax.random.key(0)).features
+    for features in (target, design):
+        np.testing.assert_array_equal(
+            features["template_aatype"][:, 0], view.TEMPLATE_AATYPE["opendde_v1"]
+        )
 
 
 @pytest.mark.slow

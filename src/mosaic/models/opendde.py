@@ -11,6 +11,8 @@ has no side chain, sequence identity or MSA column.
 The v2 weights take `DistanceConstraints`, which name chains by the ids `jfold_system`
 gives them: A, B, ... in order, with the binder first in `binder_features`."""
 
+import functools
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -19,6 +21,7 @@ from jaxtyping import Array, Float, Int, PRNGKeyArray
 from jfold import pretrained
 from jfold.featurize.views import opendde as view
 from jfold.featurize.views.opendde import (  # noqa: F401 (PairDistance, SiteDistance re-exported)
+    Architecture,
     DistanceConstraints,
     PairDistance,
     SiteDistance,
@@ -111,7 +114,9 @@ def _stack(trees):
 
 def residue_tables() -> ResidueTables:
     """Build `ResidueTables` by featurizing each amino acid in `G{}G` and `G{}`."""
-    contexts = [residue_type_features(view.features, c) for c in ("G{}G", "G{}")]
+    # Only the atom features are kept, and they do not depend on the architecture.
+    featurize = functools.partial(view.features, architecture="opendde_v2")
+    contexts = [residue_type_features(featurize, c) for c in ("G{}G", "G{}")]
     tables = [_stack([_residue_table(f) for f in c.values()]) for c in contexts]
     return ResidueTables(**jax.tree.map(jnp.asarray, _stack(tables)))
 
@@ -145,15 +150,21 @@ def target_only_features(
     chains: list[TargetChain],
     *,
     key: PRNGKeyArray,
+    architecture: Architecture,
     constraints: DistanceConstraints | None = None,
 ):
-    """Featurize `chains`, with any distance `constraints` between them.
+    """Featurize `chains` for `architecture` (`opendde_v1` or `opendde_v2`), with any
+    distance `constraints` between them.
 
     `key` randomly rotates and translates each residue's reference conformer, as upstream
     does with numpy's global RNG."""
     check_chains(chains, "OpenDDE", templates=False)
     system = jfold_system(chains)
-    return model_features(view.features(system, key=key, constraints=constraints))
+    return model_features(
+        view.features(
+            system, key=key, constraints=constraints, architecture=architecture
+        )
+    )
 
 
 def binder_features(
@@ -161,17 +172,22 @@ def binder_features(
     chains: list[TargetChain],
     *,
     key: PRNGKeyArray,
+    architecture: Architecture,
     constraints: DistanceConstraints | None = None,
 ) -> DesignFeatures:
-    """Featurize a poly-Trp binder, chain A, followed by `chains` for design, with any
-    distance `constraints`.
+    """Featurize a poly-Trp binder, chain A, followed by `chains` for design with
+    `architecture` (`opendde_v1` or `opendde_v2`), with any distance `constraints`.
 
     Trp has the most atoms, so the atoms of any binder sequence fit in its slots."""
     if binder_length < 1:
         raise ValueError("OpenDDE binder_length must be positive")
     check_chains(chains, "OpenDDE", templates=False)
     system = jfold_system([TargetChain("W" * binder_length, use_msa=False), *chains])
-    features = model_features(view.features(system, key=key, constraints=constraints))
+    features = model_features(
+        view.features(
+            system, key=key, constraints=constraints, architecture=architecture
+        )
+    )
     return DesignFeatures(
         features=features,
         residues=residue_tables(),
@@ -326,9 +342,15 @@ class OpenDDE(DiffusionStructurePredictionModel[dict | DesignFeatures]):
         designing masked (X) residues. They are under the same license as `v2`."""
         return cls._release("opendde_v2_co", **settings)
 
+    @property
+    def architecture(self) -> Architecture:
+        """`opendde_v2` if the model takes distance constraints, else `opendde_v1`. The
+        featurization depends on it."""
+        v2 = isinstance(self.model.trunk_init, ConstraintTrunkInit)
+        return "opendde_v2" if v2 else "opendde_v1"
+
     def _check_constraints(self, constraints: DistanceConstraints | None) -> None:
-        takes = isinstance(self.model.trunk_init, ConstraintTrunkInit)
-        if constraints is not None and not takes:
+        if constraints is not None and self.architecture != "opendde_v2":
             raise ValueError("only OpenDDE v2 takes distance constraints")
 
     def target_only_features(
@@ -341,7 +363,9 @@ class OpenDDE(DiffusionStructurePredictionModel[dict | DesignFeatures]):
         """Featurize `chains`, with any distance `constraints`. `key` randomly places the
         reference conformers."""
         self._check_constraints(constraints)
-        return target_only_features(chains, key=key, constraints=constraints)
+        return target_only_features(
+            chains, key=key, architecture=self.architecture, constraints=constraints
+        )
 
     def binder_features(
         self,
@@ -354,7 +378,13 @@ class OpenDDE(DiffusionStructurePredictionModel[dict | DesignFeatures]):
         """Featurize a binder, chain A, followed by `chains` for design, with any distance
         `constraints`. `key` randomly places the reference conformers."""
         self._check_constraints(constraints)
-        return binder_features(binder_length, chains, key=key, constraints=constraints)
+        return binder_features(
+            binder_length,
+            chains,
+            key=key,
+            architecture=self.architecture,
+            constraints=constraints,
+        )
 
     def set_sequence(
         self,
