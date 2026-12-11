@@ -7,17 +7,19 @@ import itertools
 from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, Literal, Self
 
 import equinox as eqx
 import gemmi
 import jax
 import jax.numpy as jnp
+import jfold
 import numpy as np
 from equinox import AbstractVar
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 from jfold.featurize import Template
 from jfold.model import StructureModel
+from jfold.nn import keep_dtypes
 from jfold.sampling import (
     Denoise,
     SamplerSettings,
@@ -350,6 +352,23 @@ class DiffusionStructurePredictionModel[Features](StructurePredictionModel[Featu
     # If False, backpropagate through the last trunk pass only.
     backprop_all_passes: AbstractVar[bool]
 
+    def accelerate(
+        self,
+        *,
+        precision: Literal["fp32", "bf16", "fp8"] = "bf16",
+        kernels: Literal["auto", "jax", "mosaic_gpu", "hopper", "blackwell"] = "auto",
+    ) -> Self:
+        """Return a copy of this backend accelerated with `jfold.accelerate`.
+
+        `precision="fp32"` and `"bf16"` remain differentiable for gradient-based design
+        (`build_loss`); `precision="fp8"` is forward-only (use for `predict`).
+        """
+        return eqx.tree_at(
+            lambda m: m.model,
+            self,
+            jfold.accelerate(self.model, precision=precision, kernels=kernels),
+        )
+
     def prepare(
         self,
         features: Features,
@@ -385,7 +404,7 @@ class DiffusionStructurePredictionModel[Features](StructurePredictionModel[Featu
         keys = jax.random.split(k_passes, recycling_steps)
 
         def one_pass(state, k):
-            return self.step(inputs, state, key=k), None
+            return keep_dtypes(self.step(inputs, state, key=k), state), None
 
         state = initial_state
         if state is None:
