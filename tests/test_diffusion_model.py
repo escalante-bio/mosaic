@@ -313,3 +313,68 @@ def test_unavailable_confidence_gives_nan_plddt_and_pae():
     np.testing.assert_allclose(
         output.backbone_coordinates[:, 1], output.structure_coordinates
     )
+
+
+def test_run_trunk_keeps_carry_dtypes_for_mixed_precision():
+    """Mixed-precision trunks that emit a different dtype stay compatible with lax.scan."""
+
+    class _BF16Trunk(_Trunk):
+        def __call__(self, features, inputs, state, *, key=None):
+            out = super().__call__(features, inputs, state, key=key)
+            return TrunkState(s=out.s.astype(jnp.bfloat16), z=out.z.astype(jnp.bfloat16))
+
+    base = _model()
+    bf16_model = eqx.tree_at(
+        lambda m: m.model.trunk, base, _BF16Trunk(base.model.trunk.w_rec)
+    )
+    key = jax.random.key(7)
+    features, inputs = bf16_model.prepare(_features(), SEQUENCE, key=key)
+    trunk = bf16_model.run_trunk(features, inputs, recycling_steps=3, key=key)
+    assert trunk.state.s.dtype == inputs.trunk.s_init.dtype
+    assert trunk.state.z.dtype == inputs.trunk.z_init.dtype
+
+
+def test_accelerate_replaces_model_functionally_and_preserves_fields():
+    from jfold.accelerate import FusedTransition
+    from jfold.nn import LayerNorm, Linear, Transition
+
+    class _TransitionTrunk(_Trunk):
+        transition: Transition
+
+        def __call__(self, features, inputs, state, *, key=None):
+            out = super().__call__(features, inputs, state, key=key)
+            return TrunkState(s=out.s, z=out.z + self.transition(out.z))
+
+    k = jax.random.split(jax.random.key(11), 3)
+    lin = lambda key, i, o: Linear(jax.random.normal(key, (o, i), jnp.float32) * 0.1)
+    tr = Transition(
+        LayerNorm(jnp.ones(C), jnp.zeros(C)),
+        lin(k[0], C, 2 * C),
+        lin(k[1], C, 2 * C),
+        lin(k[2], 2 * C, C),
+    )
+    base = _model(
+        design_recycling_steps=2, inference_recycling_steps=5, backprop_all_passes=True
+    )
+    base = eqx.tree_at(
+        lambda m: m.model.trunk, base, _TransitionTrunk(base.model.trunk.w_rec, tr)
+    )
+
+    acc = base.accelerate(precision="bf16", kernels="jax")
+    # Functional: original is unchanged, subclass fields are preserved, inner modules are fused.
+    assert isinstance(base.model.trunk.transition, Transition)
+    assert isinstance(acc.model.trunk.transition, FusedTransition)
+    assert acc.model.trunk.transition.linear_ab.weight.dtype == jnp.bfloat16
+    assert acc.design_recycling_steps == 2
+    assert acc.inference_recycling_steps == 5
+    assert acc.backprop_all_passes is True
+
+    # Differentiable under build_loss (for gradient-based design).
+    loss = acc.build_loss(loss=_DistogramSum(), features=_features())
+    (val, _), grad = eqx.filter_jit(jax.value_and_grad(loss, has_aux=True))(
+        SEQUENCE, key=jax.random.key(12)
+    )
+    assert np.isfinite(val) and np.all(np.isfinite(np.asarray(grad)))
+
+    with pytest.raises(ValueError, match="precision"):
+        base.accelerate(precision="int4")  # type: ignore[arg-type]
