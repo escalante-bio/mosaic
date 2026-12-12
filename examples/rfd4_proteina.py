@@ -24,6 +24,7 @@ with app.setup:
     from atomworks.io.parser import parse
     from atomworks.io.utils.io_utils import to_cif_file
     from jrfd4_proteina import convert, inverse_fold, release_sampling_config, sample
+    from jrfd4_proteina.kernels import is_mosaic_gpu
     from jrfd4_proteina.search import Checkpoint, beam_search
 
     import mosaic.losses.structure_prediction as sp
@@ -130,8 +131,8 @@ def _():
 
     print("Loading RFD4-Proteina...")
     _t1 = time.perf_counter()
-    # bf16 mixed precision in the flow trunk, as the reference's default `bf16-mixed`
-    model = load_rfd4_proteina().bfloat16()
+    # Accelerated flow trunk: FP8 + fused Hopper/Blackwell kernels when supported, else BF16
+    model = load_rfd4_proteina().accelerate(precision="fp8" if is_mosaic_gpu() else "bf16")
     config = release_sampling_config()
     print(f"  Loaded in {time.perf_counter() - _t1:.1f}s")
 
@@ -213,7 +214,7 @@ def _(BINDER_LENGTH, target_sequence):
     print("Building Protenix (base, 2025-06-30) loss...")
     _t0 = time.perf_counter()
 
-    protenix = Protenix.base_20250630()
+    protenix = Protenix.base_20250630().accelerate()
     features = protenix.binder_features(
         binder_length=BINDER_LENGTH,
         chains=[TargetChain(target_sequence, use_msa=True)],
