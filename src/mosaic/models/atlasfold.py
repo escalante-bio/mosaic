@@ -30,6 +30,7 @@ from mosaic.common import TOKENS
 from mosaic.models.jfold_featurize import CHAIN_IDS, check_chains
 from mosaic.structure_prediction import (
     Atom37,
+    AtomInfo,
     DiffusionStructurePredictionModel,
     TargetChain,
     TokenInfo,
@@ -44,23 +45,27 @@ DESIGN_RECYCLING_STEPS = 2
 INFERENCE_RECYCLING_STEPS = 11
 
 
-def _residue_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _residue_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build per-residue-class tables for AtlasFold's 21 classes.
 
     Return which atom14 slots exist (`[21, 14]`), each slot's atom37 index or -1
-    (`[21, 14]`), and the pseudo-beta slot (`[21]`)."""
+    (`[21, 14]`), each slot's atomic number or 0 (`[21, 14]`), and the pseudo-beta slot
+    (`[21]`)."""
     table = view.residues()
     exists = np.zeros((len(view.RESTYPES), view.ATOM14), bool)
     atom37 = -np.ones((len(view.RESTYPES), view.ATOM14), np.int32)
+    element = np.zeros((len(view.RESTYPES), view.ATOM14), np.int32)
     for i, letter in enumerate(view.RESTYPES):
-        slots = table[THREE_LETTER[letter]].extra["atom37"]
+        residue = table[THREE_LETTER[letter]]
+        slots = residue.extra["atom37"]
         exists[i, : len(slots)] = True
         atom37[i, : len(slots)] = slots
+        element[i, : len(residue.elements)] = residue.elements
     pseudo_beta = np.where(np.array(list(view.RESTYPES)) == "G", view.CA, view.CB)
-    return exists, atom37, pseudo_beta
+    return exists, atom37, element, pseudo_beta
 
 
-ATOM14_EXISTS, ATOM14_TO_ATOM37, PSEUDO_BETA = _residue_tables()
+ATOM14_EXISTS, ATOM14_TO_ATOM37, ATOM14_ELEMENT, PSEUDO_BETA = _residue_tables()
 assert view.RESTYPES[:20] == TOKENS  # AtlasFold uses mosaic's order, with X last
 
 
@@ -176,6 +181,19 @@ class AtlasFold(DiffusionStructurePredictionModel[dict]):
             asym_id=features["asym_id"] - 1,  # AtlasFold counts chains from 1
             residue_index=features["res_idx"],
             mask=features["seq_mask"].astype(bool),
+        )
+
+    def atoms(self, features: dict) -> AtomInfo:
+        num_tokens = features["aatype"].shape[0]
+        residues = jnp.argmax(features["aatype"], axis=-1)
+        mask = features["atom14_mask"].astype(bool).reshape(-1)
+        element = jnp.where(
+            mask, jnp.asarray(ATOM14_ELEMENT)[residues].reshape(-1), 0
+        ).astype(jnp.int32)
+        return AtomInfo(
+            token=jnp.repeat(jnp.arange(num_tokens, dtype=jnp.int32), view.ATOM14),
+            element=element,
+            mask=mask,
         )
 
     def atom37(self, features: dict, coords: Float[Array, "A 3"]) -> Atom37:

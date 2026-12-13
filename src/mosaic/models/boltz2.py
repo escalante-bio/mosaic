@@ -30,6 +30,7 @@ from mosaic.models.jfold_featurize import (
 from mosaic.structure_prediction import (
     ATOM37_NAMES,
     Atom37,
+    AtomInfo,
     DiffusionStructurePredictionModel,
     TargetChain,
     TokenInfo,
@@ -156,6 +157,16 @@ class Boltz2(DiffusionStructurePredictionModel[dict]):
             asym_id=features["asym_id"],
             residue_index=features["residue_index"] + 1,
             mask=features["token_pad_mask"].astype(bool),
+        )
+
+    def atoms(self, features: dict) -> AtomInfo:
+        mask = features["atom_pad_mask"] > 0
+        return AtomInfo(
+            token=features["atom_to_token"].argmax(-1).astype(jnp.int32),
+            element=jnp.where(mask, features["ref_element"].argmax(-1), 0).astype(
+                jnp.int32
+            ),
+            mask=mask,
         )
 
     def atom37(self, features: dict, coords: Float[Array, "A 3"]) -> Atom37:

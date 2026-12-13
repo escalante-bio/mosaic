@@ -36,6 +36,7 @@ from mosaic.models.jfold_featurize import (
 from mosaic.structure_prediction import (
     ATOM37_INDEX,
     Atom37,
+    AtomInfo,
     DiffusionStructurePredictionModel,
     TargetChain,
     TokenInfo,
@@ -433,6 +434,19 @@ class Protenix(DiffusionStructurePredictionModel[dict | ProtenixDesignFeatures])
             residue_index=feats["residue_index"],
             mask=jnp.ones(feats["restype"].shape[0], bool),
         )
+
+    def atoms(self, features) -> AtomInfo:
+        feats = _feat(features)
+        token = feats["atom_to_token_idx"].astype(jnp.int32)
+        mask = (
+            feats["atom_pad_mask"].astype(bool)
+            if "atom_pad_mask" in feats
+            else jnp.ones(token.shape, bool)
+        )
+        element = jnp.where(mask, feats["ref_element"].argmax(-1) + 1, 0).astype(
+            jnp.int32
+        )
+        return AtomInfo(token=token, element=element, mask=mask)
 
     def atom37(self, features, coords: Float[Array, "A 3"]) -> Atom37:
         feats = _feat(features)

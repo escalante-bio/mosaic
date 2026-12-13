@@ -288,6 +288,14 @@ class TokenInfo(eqx.Module):
     mask: Bool[Array, " T"]  # non-padding tokens
 
 
+class AtomInfo(eqx.Module):
+    """Per-atom token index, atomic number (Z; 0 for padding) and real-atom mask."""
+
+    token: Int[Array, " A"]
+    element: Int[Array, " A"]
+    mask: Bool[Array, " A"]
+
+
 class Confidence(eqx.Module):
     plddt: Float[Array, " T"]
     pae_logits: Float[Array, "T T B"]
@@ -592,6 +600,9 @@ class DiffusionStructurePredictionModel[Features](StructurePredictionModel[Featu
 
     @abstractmethod
     def tokens(self, features: Features) -> TokenInfo: ...
+
+    @abstractmethod
+    def atoms(self, features: Features) -> AtomInfo: ...
 
     @abstractmethod
     def atom37(self, features: Features, coords: Float[Array, "A 3"]) -> Atom37: ...

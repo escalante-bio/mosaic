@@ -124,6 +124,14 @@ class FakeModel(sp.DiffusionStructurePredictionModel[FakeFeatures]):
             mask=jnp.ones(T, bool),
         )
 
+    def atoms(self, features):
+        del features
+        return sp.AtomInfo(
+            token=jnp.arange(T, dtype=jnp.int32),
+            element=jnp.full(T, 6, dtype=jnp.int32),
+            mask=jnp.ones(T, bool),
+        )
+
     def atom37(self, features, coords):
         del features
         atom37 = jnp.zeros((T, 37, 3)).at[:, 1].set(coords)  # CA only

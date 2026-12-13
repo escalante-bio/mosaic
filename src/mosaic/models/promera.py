@@ -45,6 +45,7 @@ from mosaic.models.jfold_featurize import (
 from mosaic.structure_prediction import (
     ATOM37_INDEX,
     Atom37,
+    AtomInfo,
     DiffusionStructurePredictionModel,
     TargetChain,
     TokenInfo,
@@ -351,6 +352,15 @@ class Promera(DiffusionStructurePredictionModel[PromeraFeatures]):
             asym_id=f["asym_id"],
             residue_index=f["residue_index"],
             mask=f["token_pad_mask"].astype(bool),
+        )
+
+    def atoms(self, features: PromeraFeatures) -> AtomInfo:
+        f = features.features
+        mask = f["atom_pad_mask"] > 0
+        return AtomInfo(
+            token=f["atom_to_token"].astype(jnp.int32),
+            element=jnp.where(mask, f["ref_element"], 0).astype(jnp.int32),
+            mask=mask,
         )
 
     def atom37(self, features: PromeraFeatures, coords: Float[Array, "A 3"]) -> Atom37:

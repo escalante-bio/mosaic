@@ -44,6 +44,7 @@ from mosaic.models.jfold_featurize import check_chains, jfold_system
 from mosaic.structure_prediction import (
     ATOM37_INDEX,
     Atom37,
+    AtomInfo,
     DiffusionStructurePredictionModel,
     TargetChain,
     TokenInfo,
@@ -177,6 +178,14 @@ class BioEmu2(DiffusionStructurePredictionModel[dict]):
             asym_id=asym_id,
             residue_index=index - chain_start + 1,
             mask=features["token_pad_mask"].astype(bool),
+        )
+
+    def atoms(self, features: dict[str, Array]) -> AtomInfo:
+        mask = features["atom_pad_mask"].astype(bool)
+        return AtomInfo(
+            token=features["token_idx_at_atom"].astype(jnp.int32),
+            element=jnp.where(mask, features["element"], 0).astype(jnp.int32),
+            mask=mask,
         )
 
     def atom37(self, features: dict[str, Array], coords: Float[Array, "N 3"]) -> Atom37:

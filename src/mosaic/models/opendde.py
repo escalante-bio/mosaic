@@ -42,7 +42,9 @@ from mosaic.models.jfold_featurize import (
 from mosaic.structure_prediction import (
     ATOM37_NAMES,
     Atom37,
+    AtomInfo,
     DiffusionStructurePredictionModel,
+    Inputs,
     TargetChain,
     TokenInfo,
     scatter_atom37,
@@ -196,11 +198,17 @@ def binder_features(
     )
 
 
-def rebuild_binder(design: DesignFeatures, sequence, key: PRNGKeyArray) -> dict:
+def rebuild_binder(
+    design: DesignFeatures,
+    sequence,
+    key: PRNGKeyArray | None = None,
+    *,
+    place: bool = True,
+) -> dict:
     """Return the design's atom features with binder residues set to `argmax(sequence)`.
 
     The binder's atoms are packed at the front, followed by the target atoms, and the
-    remaining slots become padding. As upstream does, each binder residue's reference
+    remaining slots become padding. When `place` is True, each binder residue's reference
     conformer is randomly rotated and then translated by up to 1 Å along each axis. Each
     binder residue keeps two structural tokens, and glycine's side-chain token has no
     atoms."""
@@ -232,15 +240,20 @@ def rebuild_binder(design: DesignFeatures, sequence, key: PRNGKeyArray) -> dict:
         """Return the frame atom indices `f[name]` with the first `tokens` rows replaced."""
         return jnp.concatenate([binder, f[name][tokens:] + shift])
 
-    k_rotation, k_translation = jax.random.split(key)
-    rotation = jax.vmap(random_rotation)(jax.random.split(k_rotation, length))
-    translation = jax.random.uniform(k_translation, (length, 3), minval=-1, maxval=1)
-    ref_pos = jnp.einsum("lij,laj->lai", rotation, pick(tables.atoms["ref_pos"]))
+    ref_pos = pick(tables.atoms["ref_pos"])
+    if place:
+        k_rotation, k_translation = jax.random.split(key)
+        rotation = jax.vmap(random_rotation)(jax.random.split(k_rotation, length))
+        translation = jax.random.uniform(k_translation, (length, 3), minval=-1, maxval=1)
+        ref_pos = (
+            jnp.einsum("lij,laj->lai", rotation, ref_pos, precision="highest")
+            + translation[:, None]
+        )
     residue = jnp.broadcast_to(jnp.arange(length)[:, None], dest.shape)
     structural_token = 2 * residue + pick(tables.structural_token)
     structural_frame = start[:, None, None] + pick(tables.structural_frame)
     return {k: repack(pick(tables.atoms[k]), k) for k in RESIDUE_ATOM_KEYS} | {
-        "ref_pos": repack(ref_pos + translation[:, None], "ref_pos"),
+        "ref_pos": repack(ref_pos, "ref_pos"),
         "atom_to_token_idx": repack(residue, "atom_to_token_idx", num_tokens),
         "ref_space_uid": repack(residue, "ref_space_uid", num_tokens),
         "atom_to_structural_token_idx": repack(
@@ -258,8 +271,38 @@ def rebuild_binder(design: DesignFeatures, sequence, key: PRNGKeyArray) -> dict:
     }
 
 
+def place_conformers(features: dict, key: PRNGKeyArray) -> dict:
+    """Return `features` with every residue's reference conformer placed anew, as upstream
+    featurization does for each seed: centred, rotated uniformly at random, then translated
+    by up to 1 Å along each axis. Padding atoms keep their positions.
+
+    Featurization has already placed each conformer at a random pose, and a uniformly
+    random rotation of any rotation is uniformly random, so this draws from the same
+    distribution as featurizing again with a new key."""
+    pos, uid = features["ref_pos"], features["ref_space_uid"]
+    num = features["restype"].shape[0]
+    real = uid < num  # padding atoms have `num`
+    group = jnp.where(real, uid, 0)
+    weight = real.astype(pos.dtype)
+    count = jax.ops.segment_sum(weight, group, num)
+    centre = jax.ops.segment_sum(pos * weight[:, None], group, num)
+    centre = centre / jnp.maximum(count, 1.0)[:, None]
+    k_rotation, k_translation = jax.random.split(key)
+    rotation = jax.vmap(random_rotation)(jax.random.split(k_rotation, num))
+    translation = jax.random.uniform(k_translation, (num, 3), minval=-1, maxval=1)
+    placed = jnp.einsum(
+        "aij,aj->ai", rotation[group], pos - centre[group], precision="highest"
+    )
+    placed = placed + translation[group]
+    return features | {"ref_pos": jnp.where(real[:, None], placed, pos)}
+
+
 def set_binder_sequence(
-    design: DesignFeatures, sequence: Float[Array, "L 20"], key: PRNGKeyArray
+    design: DesignFeatures,
+    sequence: Float[Array, "L 20"],
+    key: PRNGKeyArray | None = None,
+    *,
+    place: bool = True,
 ) -> DesignFeatures:
     """Set the binder's `restype`, `profile` and MSA query row to the soft `sequence`.
 
@@ -281,7 +324,7 @@ def set_binder_sequence(
         "profile": f["profile"].at[: len(soft)].set(soft),
         "msa": f["msa"].at[0, : len(soft)].set(soft),
     }
-    features = f | rebuild_binder(design, sequence, key) | channels
+    features = f | rebuild_binder(design, sequence, key, place=place) | channels
     return eqx.tree_at(lambda d: d.features, design, features)
 
 
@@ -396,6 +439,27 @@ class OpenDDE(DiffusionStructurePredictionModel[dict | DesignFeatures]):
         """Set the binder's sequence and rebuild its atoms."""
         return set_binder_sequence(features, sequence, key)
 
+    def prepare(
+        self,
+        features: dict | DesignFeatures,
+        sequence: Float[Array, "L 20"] | None,
+        *,
+        key: PRNGKeyArray,
+    ) -> tuple[dict | DesignFeatures, Inputs]:
+        """Set the binder sequence if one is given, place every reference conformer anew
+        from `key`, as upstream does for each seed, then embed the features."""
+        k_place, k_embed = jax.random.split(key)
+        if sequence is not None:
+            # Skip random binder placement here because `place_conformers` immediately
+            # places every residue (binder and target) anew from `k_place`.
+            features = set_binder_sequence(features, sequence, place=False)
+        if isinstance(features, DesignFeatures):
+            placed = place_conformers(features.features, k_place)
+            features = eqx.tree_at(lambda d: d.features, features, placed)
+        else:
+            features = place_conformers(features, k_place)
+        return features, self.embed(features, key=k_embed)
+
     def jfold_features(self, features) -> JFeatures:
         return jfold_opendde.features(_dict(features))
 
@@ -407,6 +471,17 @@ class OpenDDE(DiffusionStructurePredictionModel[dict | DesignFeatures]):
             residue_index=f["residue_index"],
             mask=jnp.ones(f["asym_id"].shape, bool),
         )
+
+    def atoms(self, features) -> AtomInfo:
+        f = _dict(features)
+        token = f["atom_to_token_idx"].astype(jnp.int32)
+        mask = (
+            f["atom_pad_mask"].astype(bool)
+            if "atom_pad_mask" in f
+            else jnp.ones(token.shape, bool)
+        )
+        element = jnp.where(mask, f["ref_element"].argmax(-1) + 1, 0).astype(jnp.int32)
+        return AtomInfo(token=token, element=element, mask=mask)
 
     def atom37(self, features, coords: Float[Array, "A 3"]) -> Atom37:
         """Scatter atoms to atom37 by atom name, including `OXT`."""

@@ -28,6 +28,7 @@ from mosaic.models.jfold_featurize import (
 from mosaic.structure_prediction import (
     ATOM37_INDEX,
     Atom37,
+    AtomInfo,
     DiffusionStructurePredictionModel,
     TargetChain,
     TokenInfo,
@@ -182,6 +183,16 @@ class OpenFold3(DiffusionStructurePredictionModel[dict]):
             asym_id=features["asym_id"] - 1,  # OpenFold3 counts chains from 1
             residue_index=features["residue_index"],
             mask=features["token_mask"].astype(bool),
+        )
+
+    def atoms(self, features: dict) -> AtomInfo:
+        mask = features["atom_mask"] > 0
+        return AtomInfo(
+            token=features["atom_to_token_index"].astype(jnp.int32),
+            element=jnp.where(mask, features["ref_element"].argmax(-1) + 1, 0).astype(
+                jnp.int32
+            ),
+            mask=mask,
         )
 
     def atom37(self, features: dict, coords: Float[Array, "A 3"]) -> Atom37:
