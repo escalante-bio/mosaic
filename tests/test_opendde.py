@@ -134,6 +134,96 @@ def test_v1_refuses_constraints():
         )
 
 
+def _check_placement(placed, original):
+    """Check that `placed` moves each real residue's conformer rigidly to a centroid within
+    1 Å of the origin along each axis, and leaves padding atoms where they were."""
+    uid = np.asarray(original["ref_space_uid"])
+    real = uid < original["restype"].shape[0]
+    _assert_same_conformers(
+        np.asarray(placed["ref_pos"])[real],
+        np.asarray(original["ref_pos"])[real],
+        uid[real],
+    )
+    for t in np.unique(uid[real]):
+        centre = np.asarray(placed["ref_pos"])[uid == t].mean(0)
+        assert np.all(np.abs(centre) <= 1.0 + 1e-4), (t, centre)
+    np.testing.assert_array_equal(
+        np.asarray(placed["ref_pos"])[~real], np.asarray(original["ref_pos"])[~real]
+    )
+
+
+def test_place_conformers():
+    target = [
+        TargetChain("MKTAYIAKQRG", use_msa=False),
+        TargetChain("ACDW", use_msa=False),
+    ]
+    features = opendde.target_only_features(
+        target, architecture="opendde_v2", key=jax.random.key(0)
+    )
+    a = opendde.place_conformers(features, jax.random.key(1))
+    b = opendde.place_conformers(features, jax.random.key(2))
+    _check_placement(a, features)
+    _check_placement(b, features)
+    # `segment_sum` on GPU uses atomic float adds, which can vary by 1-2 ULPs across calls.
+    np.testing.assert_allclose(
+        a["ref_pos"],
+        opendde.place_conformers(features, jax.random.key(1))["ref_pos"],
+        atol=1e-6,
+    )
+    assert (
+        np.abs(np.asarray(a["ref_pos"]) - np.asarray(b["ref_pos"])).min(-1).max() > 0.1
+    )
+    assert {k for k in features if not np.array_equal(a[k], features[k])} == {"ref_pos"}
+    # A shorter binder sequence leaves padding atoms, which must not move.
+    design = opendde.binder_features(
+        4, target, architecture="opendde_v2", key=jax.random.key(0)
+    )
+    designed = opendde.set_binder_sequence(design, _onehot("ACDG"), jax.random.key(3))
+    assert not designed.features["atom_pad_mask"].all()
+    _check_placement(
+        opendde.place_conformers(designed.features, jax.random.key(4)),
+        designed.features,
+    )
+
+
+class _NoEmbed(OpenDDE):
+    """OpenDDE without weights, whose `embed` returns nothing, to test `prepare`."""
+
+    def embed(self, features, *, key):
+        return None
+
+
+def test_prepare_places_conformers_per_key():
+    """Check that `prepare` places the conformers anew from its key, for target-only and
+    design features, and changes nothing else."""
+    model = _NoEmbed(types.SimpleNamespace())
+    target = [TargetChain("MKTAYIAKQRG", use_msa=False)]
+    features = opendde.target_only_features(
+        target, architecture="opendde_v2", key=jax.random.key(0)
+    )
+    a, _ = model.prepare(features, None, key=jax.random.key(1))
+    b, _ = model.prepare(features, None, key=jax.random.key(2))
+    again, _ = model.prepare(features, None, key=jax.random.key(1))
+    np.testing.assert_allclose(a["ref_pos"], again["ref_pos"], atol=1e-6)
+    assert not np.allclose(a["ref_pos"], b["ref_pos"])
+    _check_placement(a, features)
+    assert {k for k in features if not np.array_equal(a[k], features[k])} == {"ref_pos"}
+
+    design = opendde.binder_features(
+        4, target, architecture="opendde_v2", key=jax.random.key(0)
+    )
+    designed, _ = model.prepare(design, _onehot("ACDE"), key=jax.random.key(1))
+    other, _ = model.prepare(design, _onehot("ACDE"), key=jax.random.key(2))
+    # The conformers' shapes and the padding do not depend on the rebuild's key.
+    rebuilt = opendde.set_binder_sequence(design, _onehot("ACDE"), jax.random.key(9))
+    _check_placement(designed.features, rebuilt.features)
+    target_atoms = np.asarray(designed.features["atom_to_token_idx"]) >= 4
+    assert not np.allclose(
+        np.asarray(designed.features["ref_pos"])[target_atoms],
+        np.asarray(other.features["ref_pos"])[target_atoms],
+    )
+
+
 def test_x_is_a_masked_backbone():
     """Check that an X in a target keeps only its backbone atoms, as upstream's masked
     design does."""
