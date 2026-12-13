@@ -42,6 +42,7 @@ from mosaic.models.jfold_featurize import (
 from mosaic.structure_prediction import (
     ATOM37_NAMES,
     Atom37,
+    AtomInfo,
     DiffusionStructurePredictionModel,
     Inputs,
     TargetChain,
@@ -470,6 +471,17 @@ class OpenDDE(DiffusionStructurePredictionModel[dict | DesignFeatures]):
             residue_index=f["residue_index"],
             mask=jnp.ones(f["asym_id"].shape, bool),
         )
+
+    def atoms(self, features) -> AtomInfo:
+        f = _dict(features)
+        token = f["atom_to_token_idx"].astype(jnp.int32)
+        mask = (
+            f["atom_pad_mask"].astype(bool)
+            if "atom_pad_mask" in f
+            else jnp.ones(token.shape, bool)
+        )
+        element = jnp.where(mask, f["ref_element"].argmax(-1) + 1, 0).astype(jnp.int32)
+        return AtomInfo(token=token, element=element, mask=mask)
 
     def atom37(self, features, coords: Float[Array, "A 3"]) -> Atom37:
         """Scatter atoms to atom37 by atom name, including `OXT`."""

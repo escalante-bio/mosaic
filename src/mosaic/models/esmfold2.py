@@ -40,6 +40,7 @@ from mosaic.models.jfold_featurize import (
 from mosaic.structure_prediction import (
     ATOM37_INDEX,
     Atom37,
+    AtomInfo,
     DiffusionStructurePredictionModel,
     TargetChain,
     TokenInfo,
@@ -524,6 +525,15 @@ class ESMFold2(DiffusionStructurePredictionModel[ESMFold2Features]):
             asym_id=f["asym_id"].astype(jnp.int32),
             residue_index=f["residue_index"].astype(jnp.int32) + 1,
             mask=f["token_attention_mask"].astype(bool),
+        )
+
+    def atoms(self, features: ESMFold2Features) -> AtomInfo:
+        f = features.features
+        mask = f["atom_attention_mask"].astype(bool)
+        return AtomInfo(
+            token=f["atom_to_token"].astype(jnp.int32),
+            element=jnp.where(mask, f["ref_element"], 0).astype(jnp.int32),
+            mask=mask,
         )
 
     def atom37(self, features: ESMFold2Features, coords: Float[Array, "A 3"]) -> Atom37:

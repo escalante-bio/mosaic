@@ -36,6 +36,7 @@ from mosaic.models.jfold_featurize import (
 from mosaic.structure_prediction import (
     ATOM37_INDEX,
     Atom37,
+    AtomInfo,
     DiffusionStructurePredictionModel,
     TargetChain,
     TokenInfo,
@@ -316,6 +317,17 @@ class Mol1(DiffusionStructurePredictionModel[Mol1Features]):
             asym_id=f["asym_id"],
             residue_index=f["residue_index"],
             mask=jnp.ones(f["asym_id"].shape, bool),
+        )
+
+    def atoms(self, features: Mol1Features) -> AtomInfo:
+        f = features.features
+        mask = f["atom_pad_mask"].astype(bool)
+        return AtomInfo(
+            token=f["atom_to_token_idx"].astype(jnp.int32),
+            element=jnp.where(mask, f["ref_element"].argmax(-1) + 1, 0).astype(
+                jnp.int32
+            ),
+            mask=mask,
         )
 
     def atom37(self, features: Mol1Features, coords: Float[Array, "A 3"]) -> Atom37:
